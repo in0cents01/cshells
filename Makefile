@@ -19,7 +19,7 @@ debug: clean $(TARGET)
 test: $(TARGET)
 	./test.sh
 
-clean:
+lean:
 	rm -f $(TARGET) *.o
 
 install: $(TARGET)

@@ -2,12 +2,13 @@
  *
  * Features:
  *   - word splitting, single/double quotes, backslash escapes
+ *   - variable expansion: $NAME  ${NAME}  $?  $$
  *   - globbing (* ? [ ])
- *   - redirection: <  >  >>  2>  2>&1
+ *   - redirection: <  >  >>  2>  2>>  >&2  2>&1  N>  N>>  N>&M
  *   - pipelines: cmd | cmd | cmd
  *   - lists: ;  &&  ||  and background &
- *   - variable assignment prefix: FOO=bar cmd
- *   - builtins: cd  exit  echo  history  jobs  wait
+ *   - variable assignment prefix: FOO=bar cmd   (and standalone FOO=bar)
+ *   - builtins: cd  echo  exit  export  history  jobs  pwd  wait
  *   - interactive prompts, Ctrl-C handling, in-memory history (!!, !N)
  *   - script mode: ./cshell script.sh
  */
@@ -26,7 +27,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* Defined in pipe_shim.S so the optimizer cannot fold it into a no-op. */
+/* Defined in pipe_shim.c so the optimizer cannot fold it into a no-op. */
 extern int cs_pipe(int fds[2]);
 
 #define CS_MAX_INPUT 8192
@@ -47,24 +48,31 @@ static void  run_list(char **args, int n);
 static int   run_segment(char **args, int n, int bg);
 static int   run_pipeline(char **args, int n);
 static int   tokenize(const char *line, char **args, int max);
-static char *read_stream(FILE *f);
 static char *read_line(FILE *f);
 static void  run_source(FILE *f);
 static void  run_stdin_loop(void);
+static void  expand_vars(char **args, int *n);
 static void  expand_globs(char **args, int *n);
-static int   is_op(const char *s);
+static int   is_list_op(const char *s);
+static int   is_redir_op(const char *s);
+static int   redir_fd(const char *s);
+static int   redir_kind(const char *s, int *append, int *to_fd);
+static int   run_child(char **cmd, int ci, char **redir, int nr);
 static void  print_prompt(void);
 static void  on_sigint(int sig);
 static void  reap_jobs(void);
 static int   builtin(char **args, int n);
 static int   bi_cd(char **a, int n);
 static int   bi_echo(char **a, int n);
+static int   bi_export(char **a, int n);
 static int   bi_history(void);
 static int   bi_jobs(void);
+static int   bi_pwd(void);
 static int   bi_wait(void);
 static void  hist_add(const char *line);
 static int   hist_expand(const char *line, char **out);
 static char *xstrdup(const char *s);
+static char *xstrndup(const char *s, size_t n);
 static void  close_fd(int fd);
 
 int main(int argc, char **argv)
@@ -107,10 +115,10 @@ static void run_stdin_loop(void)
 
     while ((line = read_line(stdin)) != NULL) {
         char *expanded = NULL;
+
         if (!line[0]) { free(line); continue; }
         if (hist_expand(line, &expanded)) {
             printf("%s\n", expanded);
-            hist_add(expanded);
             if (strlen(expanded) >= CS_MAX_INPUT) {
                 fprintf(stderr, "cshell: history expansion too long\n");
                 free(expanded);
@@ -119,14 +127,14 @@ static void run_stdin_loop(void)
             }
             free(line);
             line = expanded;
-            hist_add(line);
-        } else {
-            hist_add(line);
         }
+        hist_add(line);
+
         char **args = malloc(sizeof(char *) * MAX_ARGS);
         if (!args) { free(line); break; }
         int n = tokenize(line, args, MAX_ARGS);
         if (n > 0) {
+            expand_vars(args, &n);
             expand_globs(args, &n);
             run_list(args, n);
         }
@@ -135,27 +143,6 @@ static void run_stdin_loop(void)
         free(line);
     }
     putchar('\n');
-}
-
-/* Read an entire stream into a malloc'd, NUL-terminated buffer. */
-static char *read_stream(FILE *f)
-{
-    size_t cap = 8192, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) return NULL;
-    for (;;) {
-        if (cap - len < 2) {
-            cap *= 2;
-            char *nb = realloc(buf, cap);
-            if (!nb) { free(buf); return NULL; }
-            buf = nb;
-        }
-        size_t r = fread(buf + len, 1, cap - len - 1, f);
-        len += r;
-        if (r == 0) break;
-    }
-    buf[len] = '\0';
-    return buf;
 }
 
 /* Read one line from a stream. Returns a malloc'd string without the
@@ -196,6 +183,7 @@ static void run_source(FILE *f)
             if (args) {
                 int n = tokenize(line, args, MAX_ARGS);
                 if (n > 0) {
+                    expand_vars(args, &n);
                     expand_globs(args, &n);
                     run_list(args, n);
                 }
@@ -237,17 +225,75 @@ static char *xstrdup(const char *s)
     return d;
 }
 
+static char *xstrndup(const char *s, size_t n)
+{
+    char *d = malloc(n + 1);
+    if (d) { memcpy(d, s, n); d[n] = '\0'; }
+    return d;
+}
+
 static void close_fd(int fd)
 {
     if (fd > STDERR_FILENO) close(fd);
 }
 
-static int is_op(const char *s)
+/* List operators terminate a command segment. */
+static int is_list_op(const char *s)
 {
-    return !strcmp(s, "|") || !strcmp(s, "||") || !strcmp(s, "&&") ||
-           !strcmp(s, "&") || !strcmp(s, ";") || !strcmp(s, "<") ||
-           !strcmp(s, ">") || !strcmp(s, ">>") || !strcmp(s, "2>") ||
-           !strcmp(s, "2>&1");
+    return !strcmp(s, ";") || !strcmp(s, "&&") || !strcmp(s, "||") ||
+           !strcmp(s, "&");
+}
+
+/* Redirection operators, optionally with an fd prefix. */
+static int is_redir_op(const char *s)
+{
+    int append = 0, to_fd = -1;
+    return redir_kind(s, &append, &to_fd) > 0;
+}
+
+/* Source fd implied by a redirection token: 0, 1, or 2. */
+static int redir_fd(const char *s)
+{
+    int fd = 0;
+    if (isdigit((unsigned char)s[0])) {
+        fd = s[0] - '0';
+        if (isdigit((unsigned char)s[1])) fd = fd * 10 + (s[1] - '0');
+    }
+    return fd;
+}
+
+/* Classify a redirection token.
+ * Returns 0 = not a redirection, 1 = input, 2 = output, 3 = duplicate fd.
+ * Sets *append for >> and *to_fd for >&N. */
+static int redir_kind(const char *s, int *append, int *to_fd)
+{
+    const char *p = s;
+    int fd = STDIN_FILENO;
+
+    if (append) *append = 0;
+    if (to_fd) *to_fd = -1;
+
+    if (isdigit((unsigned char)*p)) {
+        while (isdigit((unsigned char)*p)) p++;
+        if (p == s + 1) fd = s[0] - '0';
+        else if (p == s + 2) fd = (s[0] - '0') * 10 + (s[1] - '0');
+        else return 0;
+    }
+    if (*p == '<' && p[1] == '\0') return 1;
+    if (*p == '>') {
+        if (p[1] == '\0') return 2;
+        if (p[1] == '>' && p[2] == '\0') { if (append) *append = 1; return 2; }
+        if (p[1] == '&' && isdigit((unsigned char)p[2]) && p[3] == '\0') {
+            if (to_fd) *to_fd = p[2] - '0';
+            return 3;
+        }
+    }
+    if (p == s && p[0] == '>' && p[1] == '&' &&
+        isdigit((unsigned char)p[2]) && p[3] == '\0') {
+        if (to_fd) *to_fd = p[2] - '0';
+        return 3;
+    }
+    return 0;
 }
 
 /* Split line into tokens. Operators are their own tokens even without spaces. */
@@ -284,6 +330,7 @@ static int tokenize(const char *line, char **args, int max)
         tok[tl++] = (ch);                                                   \
     } while (0)
 
+        /* A pure run of digits directly before > or < is an fd prefix. */
         while (*p && *p != ' ' && *p != '\t') {
             char c = *p;
 
@@ -314,20 +361,54 @@ static int tokenize(const char *line, char **args, int max)
                 continue;
             }
             if (c == '|' || c == ';' || c == '&' || c == '<' || c == '>') {
-                if (c == '>' && tl == 1 && tok[0] == '2') {
-                    /* 2> or 2>&1 */
-                    if (p[1] == '&' && p[2] == '1') {
-                        p += 3;
+                if (c == '>' && tl > 0) {
+                    int alldig = 1;
+                    for (size_t q = 0; q < tl; q++)
+                        if (!isdigit((unsigned char)tok[q])) { alldig = 0; break; }
+                    if (alldig && tl <= 2) {
+                        /* N> N>> N>&M  and  >&M */
+                        if (p[1] == '&' && isdigit((unsigned char)p[2]) &&
+                            p[3] != '&' && p[3] != '>') {
+                            p += 3;
+                            TOK_PUT('>');
+                            TOK_PUT('&');
+                            TOK_PUT(p[-1]);
+                            TOK_PUSH();
+                            goto next_token;
+                        }
+                        if (p[1] == '>') {
+                            p += 2;
+                            TOK_PUT('>');
+                            TOK_PUT('>');
+                            TOK_PUSH();
+                            goto next_token;
+                        }
+                        p++;
                         TOK_PUT('>');
-                        TOK_PUT('&');
-                        TOK_PUT('1');
                         TOK_PUSH();
                         goto next_token;
                     }
-                    p++;
+                }
+                if (c == '>' && tl == 0 && p[1] == '&' &&
+                    isdigit((unsigned char)p[2]) && p[3] != '&' &&
+                    p[3] != '>') {
+                    p += 3;
                     TOK_PUT('>');
+                    TOK_PUT('&');
+                    TOK_PUT(p[-1]);
                     TOK_PUSH();
                     goto next_token;
+                }
+                if (c == '<' && tl > 0) {
+                    int alldig = 1;
+                    for (size_t q = 0; q < tl; q++)
+                        if (!isdigit((unsigned char)tok[q])) { alldig = 0; break; }
+                    if (alldig && tl <= 2) {
+                        p++;
+                        TOK_PUT('<');
+                        TOK_PUSH();
+                        goto next_token;
+                    }
                 }
                 if (tl > 0) TOK_PUSH();
                 if (c == '|' && p[1] == '|') {
@@ -360,6 +441,91 @@ next_token:
     return n;
 }
 
+/* Expand $NAME, ${NAME}, $? and $$ in place. Quoted '$' stays literal. */
+static void expand_vars(char **args, int *n)
+{
+    char *out[MAX_ARGS];
+    int m = 0;
+
+    for (int i = 0; i < *n; i++) {
+        char *s = args[i];
+        size_t cap = strlen(s) + 16, len = 0;
+        char *buf = malloc(cap);
+        int in_squote = 0, in_dquote = 0;
+
+        if (!buf) { out[m++] = s; continue; }
+
+        for (size_t j = 0; s[j]; ) {
+            char c = s[j];
+
+            if (c == '\'' && !in_dquote) { in_squote = !in_squote; j++; continue; }
+            if (c == '"' && !in_squote) { in_dquote = !in_dquote; j++; continue; }
+            if (c == '\\' && s[j + 1]) {
+                if (len + 3 > cap) { cap *= 2; buf = realloc(buf, cap); }
+                buf[len++] = s[j++];
+                buf[len++] = s[j++];
+                continue;
+            }
+            if (c == '$' && !in_squote) {
+                char name[256];
+                size_t nl = 0;
+                const char *val = NULL;
+                char num[32];
+
+                j++;
+                if (s[j] == '{') {
+                    j++;
+                    while (s[j] && s[j] != '}' && nl < sizeof(name) - 1)
+                        name[nl++] = s[j++];
+                    if (s[j] == '}') j++;
+                    name[nl] = '\0';
+                } else if (s[j] == '?' || s[j] == '$' || s[j] == '!') {
+                    name[0] = s[j++];
+                    name[1] = '\0';
+                } else {
+                    while (s[j] && (isalnum((unsigned char)s[j]) || s[j] == '_') &&
+                           nl < sizeof(name) - 1)
+                        name[nl++] = s[j++];
+                    name[nl] = '\0';
+                }
+                if (!strcmp(name, "?")) {
+                    snprintf(num, sizeof(num), "%d", g_status);
+                    val = num;
+                } else if (!strcmp(name, "$")) {
+                    snprintf(num, sizeof(num), "%d", (int)getpid());
+                    val = num;
+                } else if (!strcmp(name, "!")) {
+                    snprintf(num, sizeof(num), "%d",
+                             g_job_count ? (int)g_jobs[g_job_count - 1] : 0);
+                    val = num;
+                } else if (name[0]) {
+                    val = getenv(name);
+                } else {
+                    if (len + 2 > cap) { cap *= 2; buf = realloc(buf, cap); }
+                    buf[len++] = '$';
+                    continue;
+                }
+                if (val && *val) {
+                    size_t vl = strlen(val);
+                    while (len + vl + 2 > cap) { cap *= 2; buf = realloc(buf, cap); }
+                    memcpy(buf + len, val, vl);
+                    len += vl;
+                }
+                continue;
+            }
+            if (len + 3 > cap) { cap *= 2; buf = realloc(buf, cap); }
+            buf[len++] = c;
+            j++;
+        }
+        buf[len] = '\0';
+        free(s);
+        out[m++] = buf;
+    }
+    out[m] = NULL;
+    *n = m;
+    memcpy(args, out, sizeof(char *) * (size_t)(m + 1));
+}
+
 static void expand_globs(char **args, int *n)
 {
     char *out[MAX_ARGS];
@@ -367,7 +533,7 @@ static void expand_globs(char **args, int *n)
 
     for (int i = 0; i < *n; i++) {
         char *s = args[i];
-        if (!strpbrk(s, "*?[")) {
+        if (is_redir_op(s) || !strpbrk(s, "*?[")) {
             out[m++] = s;
             continue;
         }
@@ -411,7 +577,7 @@ static void run_list(char **args, int n)
 
     while (i < n) {
         int j = i;
-        while (j < n && !is_op(args[j])) j++;
+        while (j < n && !is_list_op(args[j])) j++;
 
         int bg = (j < n && !strcmp(args[j], "&"));
         if (j > i) {
@@ -419,6 +585,7 @@ static void run_list(char **args, int n)
             if (pending == 1 && status != 0) run = 0;
             if (pending == 2 && status == 0) run = 0;
             if (run) status = run_segment(args + i, j - i, bg);
+            else status = (pending == 1) ? status : status;
         }
         if (j >= n) break;
 
@@ -430,6 +597,7 @@ static void run_list(char **args, int n)
     g_status = status;
 }
 
+/* Fork a child that applies redirections and runs cmd. */
 static int run_segment(char **args, int n, int bg)
 {
     /* leading NAME=value assignments */
@@ -441,7 +609,8 @@ static int run_segment(char **args, int n, int bg)
         for (char *q = args[first]; q < eq; q++)
             if (!isalnum((unsigned char)*q) && *q != '_') { ok = 0; break; }
         if (!ok) break;
-        setenv(args[first], eq + 1, 1);
+        if (is_redir_op(args[first]) || is_list_op(args[first])) break;
+        setenv(xstrndup(args[first], (size_t)(eq - args[first])), eq + 1, 1);
         first++;
     }
     if (first > 0) {
@@ -452,6 +621,36 @@ static int run_segment(char **args, int n, int bg)
 
     reap_jobs();
 
+    /* Split off redirections so they apply to a non-pipeline command too. */
+    char *cmd[MAX_ARGS];
+    char *redir[MAX_ARGS];
+    int ci = 0, nr = 0;
+    for (int i = 0; i < n; i++) {
+        if (is_redir_op(args[i]) && i + 1 < n &&
+            !is_redir_op(args[i + 1]) && !is_list_op(args[i + 1])) {
+            redir[nr++] = args[i];
+            redir[nr++] = args[i + 1];
+            i++;
+        } else if (is_redir_op(args[i])) {
+            redir[nr++] = args[i];
+        } else {
+            cmd[ci++] = args[i];
+        }
+    }
+    cmd[ci] = NULL;
+
+    if (ci == 0) {
+        if (nr) {
+            fprintf(stderr, "cshell: redirect with no command\n");
+            return 1;
+        }
+        return 0;
+    }
+
+    int has_pipe = 0;
+    for (int i = 0; i < ci; i++)
+        if (!strcmp(cmd[i], "|")) { has_pipe = 1; break; }
+
     if (bg) {
         pid_t pid = fork();
         if (pid < 0) {
@@ -461,7 +660,8 @@ static int run_segment(char **args, int n, int bg)
         if (pid == 0) {
             signal(SIGINT, SIG_DFL);
             signal(SIGQUIT, SIG_DFL);
-            int st = run_segment(args, n, 0);
+            int st = has_pipe ? run_pipeline(cmd, ci)
+                              : run_child(cmd, ci, redir, nr);
             _exit(st & 0xff);
         }
         if (g_job_count < MAX_JOBS) g_jobs[g_job_count++] = pid;
@@ -469,8 +669,10 @@ static int run_segment(char **args, int n, int bg)
         return 0;
     }
 
-    if (builtin(args, n)) return g_status;
-    return run_pipeline(args, n);
+    if (has_pipe) return run_pipeline(cmd, ci);
+
+    if (builtin(cmd, ci)) return g_status;
+    return run_child(cmd, ci, redir, nr);
 }
 
 static int run_pipeline(char **args, int n)
@@ -493,19 +695,14 @@ static int run_pipeline(char **args, int n)
         int append = 0, err_to_out = 0;
 
         for (int j = start; j < i; j++) {
-            if (!strcmp(args[j], "<") && j + 1 < i) {
+            int kind = redir_kind(args[j], &append, NULL);
+            if (kind == 1 && j + 1 < i) {
                 in_file = args[++j];
-            } else if (!strcmp(args[j], ">") && j + 1 < i) {
+            } else if (kind == 2 && j + 1 < i) {
                 out_file = args[++j];
-                append = 0;
-            } else if (!strcmp(args[j], ">>") && j + 1 < i) {
-                out_file = args[++j];
-                append = 1;
-            } else if (!strcmp(args[j], "2>") && j + 1 < i) {
-                err_file = args[++j];
-            } else if (!strcmp(args[j], "2>&1")) {
+            } else if (kind == 3) {
                 err_to_out = 1;
-            } else {
+            } else if (!is_redir_op(args[j])) {
                 cmd[ci++] = args[j];
             }
         }
@@ -560,17 +757,19 @@ static int run_pipeline(char **args, int n)
             }
             if (err_to_out) dup2(STDOUT_FILENO, STDERR_FILENO);
 
-            /* Close every pipe descriptor this child inherited. */
+            /* Close every inherited pipe descriptor, including the ends this
+             * segment already dup2'd onto stdin/stdout. */
             for (int k = 0; k < MAX_PIPE; k++) {
                 close_fd(pipes[k][0]);
                 close_fd(pipes[k][1]);
             }
 
+            /* Builtins run in the child when part of a pipeline. stdout is
+             * block-buffered when it points at a pipe, so flush before
+             * _exit or the output is discarded. */
             int bi = builtin(cmd, ci);
-            if (bi == 1) {
-                /* cd inside a pipeline cannot affect the parent */
-                _exit(bi_cd(cmd, ci));
-            }
+            fflush(NULL);
+            if (bi == 1) _exit(g_status & 0xff);
             if (bi == 2) _exit(0);
             execvp(cmd[0], cmd);
             fprintf(stderr, "cshell: %s: %s\n", cmd[0], strerror(errno));
@@ -598,14 +797,92 @@ static int run_pipeline(char **args, int n)
     return status;
 }
 
-/* returns: 0 = not a builtin, 1 = ran, 2 = exit */
+/* Apply redirections to a single (non-pipeline) command and run it. */
+static int run_child(char **cmd, int ci, char **redir, int nr)
+{
+    int saved[3] = { -1, -1, -1 };
+    int to_fd = -1, append = 0;
+
+    /* Validate and open everything before touching our own descriptors. */
+    for (int i = 0; i < nr; i += 2) {
+        int kind = redir_kind(redir[i], &append, &to_fd);
+        int fd = redir_fd(redir[i]);
+
+        if (kind == 3) {
+            if (to_fd < 0) continue;
+            if (to_fd > 2) {
+                fprintf(stderr, "cshell: %d: bad file descriptor\n", to_fd);
+                return 1;
+            }
+            if (saved[fd] < 0) saved[fd] = dup(fd);
+            dup2(to_fd, fd);
+            continue;
+        }
+        if (i + 1 >= nr) {
+            fprintf(stderr, "cshell: %s: missing filename\n", redir[i]);
+            return 1;
+        }
+        const char *path = redir[i + 1];
+        if (kind == 1) {
+            int nfd = open(path, O_RDONLY);
+            if (nfd < 0) {
+                fprintf(stderr, "cshell: %s: %s\n", path, strerror(errno));
+                return 1;
+            }
+            if (saved[fd] < 0) saved[fd] = dup(fd);
+            dup2(nfd, fd);
+            close(nfd);
+        } else if (kind == 2) {
+            int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+            int nfd = open(path, flags, 0644);
+            if (nfd < 0) {
+                fprintf(stderr, "cshell: %s: %s\n", path, strerror(errno));
+                return 1;
+            }
+            if (saved[fd] < 0) saved[fd] = dup(fd);
+            dup2(nfd, fd);
+            close(nfd);
+        }
+    }
+
+    int st;
+    if (builtin(cmd, ci)) {
+        st = g_status;
+    } else {
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            st = 1;
+        } else if (pid == 0) {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGQUIT, SIG_DFL);
+            execvp(cmd[0], cmd);
+            fprintf(stderr, "cshell: %s: %s\n", cmd[0], strerror(errno));
+            _exit(errno == ENOENT ? 127 : 126);
+        } else {
+            int wst;
+            waitpid(pid, &wst, 0);
+            if (WIFEXITED(wst)) st = WEXITSTATUS(wst);
+            else if (WIFSIGNALED(wst)) st = 128 + WTERMSIG(wst);
+            else st = 1;
+        }
+    }
+
+    for (int f = 0; f < 3; f++)
+        if (saved[f] >= 0) { dup2(saved[f], f); close(saved[f]); }
+    return st;
+}
+
+/* returns: 0 = not a builtin, 1 = ran (status in g_status), 2 = exit */
 static int builtin(char **args, int n)
 {
     if (!args[0]) return 0;
     if (!strcmp(args[0], "cd"))     { g_status = bi_cd(args, n); return 1; }
     if (!strcmp(args[0], "echo"))   { g_status = bi_echo(args, n); return 1; }
+    if (!strcmp(args[0], "export")) { g_status = bi_export(args, n); return 1; }
     if (!strcmp(args[0], "history")){ g_status = bi_history(); return 1; }
     if (!strcmp(args[0], "jobs"))   { g_status = bi_jobs(); return 1; }
+    if (!strcmp(args[0], "pwd"))    { g_status = bi_pwd(); return 1; }
     if (!strcmp(args[0], "wait"))   { g_status = bi_wait(); return 1; }
     if (!strcmp(args[0], "exit")) {
         int code = (n > 1) ? atoi(args[1]) : g_status;
@@ -629,11 +906,13 @@ static int bi_cd(char **a, int n)
         target = g_prev_cwd;
         printf("%s\n", target);
     }
-    if (!getcwd(g_prev_cwd, sizeof(g_prev_cwd))) g_prev_cwd[0] = '\0';
+    char cur[PATH_MAX];
+    if (!getcwd(cur, sizeof(cur))) cur[0] = '\0';
     if (chdir(target) != 0) {
         fprintf(stderr, "cshell: cd: %s: %s\n", target, strerror(errno));
         return 1;
     }
+    if (cur[0]) snprintf(g_prev_cwd, sizeof(g_prev_cwd), "%s", cur);
     return 0;
 }
 
@@ -647,6 +926,22 @@ static int bi_echo(char **a, int n)
     }
     if (nl) putchar('\n');
     return 0;
+}
+
+static int bi_export(char **a, int n)
+{
+    int st = 0;
+    for (int i = 1; i < n; i++) {
+        char *eq = strchr(a[i], '=');
+        if (!eq || eq == a[i]) continue;
+        char *name = xstrndup(a[i], (size_t)(eq - a[i]));
+        if (setenv(name, eq + 1, 1) != 0) {
+            fprintf(stderr, "cshell: export: %s: %s\n", name, strerror(errno));
+            st = 1;
+        }
+        free(name);
+    }
+    return st;
 }
 
 static int bi_history(void)
@@ -664,10 +959,21 @@ static int bi_jobs(void)
     return 0;
 }
 
+static int bi_pwd(void)
+{
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        fprintf(stderr, "cshell: pwd: %s\n", strerror(errno));
+        return 1;
+    }
+    printf("%s\n", cwd);
+    return 0;
+}
+
 static int bi_wait(void)
 {
-    int st;
     while (g_job_count > 0) {
+        int st;
         pid_t pid = waitpid(g_jobs[0], &st, 0);
         if (pid < 0) break;
         for (int i = 0; i < g_job_count; i++)

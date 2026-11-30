@@ -1,2 +1,2 @@
-# cshells
+# shells 
 ![Shell project](assets/shell.png)

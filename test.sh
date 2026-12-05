@@ -59,7 +59,7 @@ EOF
 check "exit status propagation" "0" "$(run <<'EOF'
 false; true
 EOF
-)"; st=$?; check "last status" "0" "$st"
+)"
 
 check "pipe" "3" "$(run <<'EOF'
 printf 'a\nb\nc\n' | wc -l

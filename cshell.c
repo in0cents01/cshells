@@ -35,6 +35,8 @@ extern int cs_pipe(int fds[2]);
 #define MAX_PIPE  64
 #define MAX_JOBS  256
 #define MAX_HIST  512
+/* realloc that keeps the old block on failure so callers can bail safely. */
+#define GROW(p) do { void *nb_ = realloc((p), cap); if (nb_) (p) = nb_; } while (0)
 
 static int   g_interactive;
 static int   g_status;
@@ -43,6 +45,11 @@ static pid_t g_jobs[MAX_JOBS];
 static int   g_job_count;
 static char *g_hist[MAX_HIST];
 static int   g_hist_count;
+static const char *g_hist_file;
+/* Per-argument flags, parallel to the argv passed to expand_vars/run_list so
+ * quoting and redirection forms survive tokenization. */
+#define ARG_QUOTED 0x01   /* token contained a quote: never glob it */
+static unsigned char g_argflags[MAX_ARGS];
 
 static void  run_list(char **args, int n);
 static int   run_segment(char **args, int n, int bg);
@@ -57,7 +64,8 @@ static int   is_list_op(const char *s);
 static int   is_redir_op(const char *s);
 static int   redir_fd(const char *s);
 static int   redir_kind(const char *s, int *append, int *to_fd);
-static int   run_child(char **cmd, int ci, char **redir, int nr);
+static int   run_child(char **cmd, int ci, char **redir,
+                       const unsigned char *has_operand, int nr);
 static void  print_prompt(void);
 static void  on_sigint(int sig);
 static void  reap_jobs(void);
@@ -70,6 +78,8 @@ static int   bi_jobs(void);
 static int   bi_pwd(void);
 static int   bi_wait(void);
 static void  hist_add(const char *line);
+static void  hist_load(void);
+static void  hist_save(void);
 static int   hist_expand(const char *line, char **out);
 static char *xstrdup(const char *s);
 static char *xstrndup(const char *s, size_t n);
@@ -78,6 +88,9 @@ static void  close_fd(int fd);
 int main(int argc, char **argv)
 {
     struct sigaction sa;
+
+    /* Jobs are done before the shell exits, so nothing is reparented. */
+    g_hist_file = getenv("HISTFILE");
 
     g_interactive = isatty(STDIN_FILENO);
     memset(&sa, 0, sizeof(sa));
@@ -105,7 +118,9 @@ int main(int argc, char **argv)
         return g_status;
     }
 
+    hist_load();
     run_stdin_loop();
+    hist_save();
     return g_status;
 }
 
@@ -305,9 +320,24 @@ static int tokenize(const char *line, char **args, int max)
 #define TOK_PUSH()                                                          \
     do {                                                                    \
         tok[tl] = '\0';                                                     \
-        if (n < max - 1) args[n++] = tok;                                   \
-        else { free(tok); return n; }                                       \
+        if (n < max - 1) {                                                  \
+            if (has_quote) g_argflags[n] |= ARG_QUOTED;                     \
+            args[n++] = tok;                                                \
+        } else free(tok);                                                   \
         tok = NULL;                                                         \
+    } while (0)
+
+/* Next byte arrives literally: no quote, operator or glob treatment. */
+#define TOK_LIT(ch)                                                         \
+    do {                                                                    \
+        if (tl + 2 > tc) {                                                  \
+            tc *= 2;                                                        \
+            char *nb = realloc(tok, tc);                                    \
+            if (!nb) { free(tok); return n; }                               \
+            tok = nb;                                                       \
+        }                                                                   \
+        g_argflags[n] |= ARG_QUOTED;                                        \
+        tok[tl++] = (ch);                                                   \
     } while (0)
 
     while (*p) {
@@ -346,9 +376,9 @@ static int tokenize(const char *line, char **args, int max)
                          p[1] == '`' || p[1] == '\n')) {
                         p++;
                         if (*p == '\n') { p++; continue; }
-                        TOK_PUT(*p++);
+                        TOK_LIT(*p++);
                     } else {
-                        TOK_PUT(*p++);
+                        TOK_LIT(*p++);
                     }
                 }
                 if (*p == q) p++;
@@ -357,7 +387,7 @@ static int tokenize(const char *line, char **args, int max)
             if (c == '\\' && p[1]) {
                 p++;
                 if (*p == '\n') { p++; continue; }   /* line continuation */
-                TOK_PUT(*p++);
+                TOK_LIT(*p++);
                 continue;
             }
             if (c == '|' || c == ';' || c == '&' || c == '<' || c == '>') {
@@ -365,7 +395,7 @@ static int tokenize(const char *line, char **args, int max)
                     int alldig = 1;
                     for (size_t q = 0; q < tl; q++)
                         if (!isdigit((unsigned char)tok[q])) { alldig = 0; break; }
-                    if (alldig && tl <= 2) {
+                    if (alldig) {
                         /* N> N>> N>&M  and  >&M */
                         if (p[1] == '&' && isdigit((unsigned char)p[2]) &&
                             p[3] != '&' && p[3] != '>') {
@@ -403,7 +433,7 @@ static int tokenize(const char *line, char **args, int max)
                     int alldig = 1;
                     for (size_t q = 0; q < tl; q++)
                         if (!isdigit((unsigned char)tok[q])) { alldig = 0; break; }
-                    if (alldig && tl <= 2) {
+                    if (alldig) {
                         p++;
                         TOK_PUT('<');
                         TOK_PUSH();
@@ -445,6 +475,7 @@ next_token:
 static void expand_vars(char **args, int *n)
 {
     char *out[MAX_ARGS];
+    unsigned char flags[MAX_ARGS];
     int m = 0;
 
     for (int i = 0; i < *n; i++) {
@@ -453,7 +484,13 @@ static void expand_vars(char **args, int *n)
         char *buf = malloc(cap);
         int in_squote = 0, in_dquote = 0;
 
-        if (!buf) { out[m++] = s; continue; }
+        /* Nothing to expand: skip the copy entirely (hot path). */
+        if (!strpbrk(s, "$'\"\\") || !buf) {
+            out[m++] = s;
+            flags[m - 1] = g_argflags[i];
+            free(buf);
+            continue;
+        }
 
         for (size_t j = 0; s[j]; ) {
             char c = s[j];
@@ -461,7 +498,7 @@ static void expand_vars(char **args, int *n)
             if (c == '\'' && !in_dquote) { in_squote = !in_squote; j++; continue; }
             if (c == '"' && !in_squote) { in_dquote = !in_dquote; j++; continue; }
             if (c == '\\' && s[j + 1]) {
-                if (len + 3 > cap) { cap *= 2; buf = realloc(buf, cap); }
+                if (len + 3 > cap) { cap *= 2; GROW(buf); if (!buf) goto keep; }
                 buf[len++] = s[j++];
                 buf[len++] = s[j++];
                 continue;
@@ -478,6 +515,12 @@ static void expand_vars(char **args, int *n)
                     while (s[j] && s[j] != '}' && nl < sizeof(name) - 1)
                         name[nl++] = s[j++];
                     if (s[j] == '}') j++;
+                    if (!nl) {
+                        /* $ or ${} with no name: literal '$'. */
+                        if (len + 2 > cap) { cap *= 2; GROW(buf); if (!buf) goto keep; }
+                        buf[len++] = '$';
+                        continue;
+                    }
                     name[nl] = '\0';
                 } else if (s[j] == '?' || s[j] == '$' || s[j] == '!') {
                     name[0] = s[j++];
@@ -501,57 +544,77 @@ static void expand_vars(char **args, int *n)
                 } else if (name[0]) {
                     val = getenv(name);
                 } else {
-                    if (len + 2 > cap) { cap *= 2; buf = realloc(buf, cap); }
+                    if (len + 2 > cap) { cap *= 2; GROW(buf); if (!buf) goto keep; }
                     buf[len++] = '$';
                     continue;
                 }
                 if (val && *val) {
                     size_t vl = strlen(val);
-                    while (len + vl + 2 > cap) { cap *= 2; buf = realloc(buf, cap); }
+                    while (len + vl + 2 > cap) { cap *= 2; }
+                    GROW(buf);
+                    if (!buf) goto keep;
                     memcpy(buf + len, val, vl);
                     len += vl;
                 }
                 continue;
             }
-            if (len + 3 > cap) { cap *= 2; buf = realloc(buf, cap); }
+            if (len + 3 > cap) { cap *= 2; GROW(buf); if (!buf) goto keep; }
             buf[len++] = c;
             j++;
         }
         buf[len] = '\0';
         free(s);
         out[m++] = buf;
+        flags[m - 1] = g_argflags[i];
+        continue;
+keep:
+        /* Allocation failure: hand back the original owned pointer. */
+        free(buf);
+        out[m++] = s;
+        flags[m - 1] = g_argflags[i];
     }
     out[m] = NULL;
     *n = m;
     memcpy(args, out, sizeof(char *) * (size_t)(m + 1));
+    memcpy(g_argflags, flags, (size_t)m);
 }
 
 static void expand_globs(char **args, int *n)
 {
     char *out[MAX_ARGS];
+    unsigned char flags[MAX_ARGS];
     int m = 0;
 
     for (int i = 0; i < *n; i++) {
         char *s = args[i];
-        if (is_redir_op(s) || !strpbrk(s, "*?[")) {
+        if ((g_argflags[i] & ARG_QUOTED) || is_redir_op(s) ||
+            !strpbrk(s, "*?[")) {
             out[m++] = s;
+            flags[m - 1] = g_argflags[i];
             continue;
         }
         glob_t g;
         memset(&g, 0, sizeof(g));
-        if (glob(s, 0, NULL, &g) == 0 && g.gl_pathc > 0) {
+        /* GLOB_NOCHECK keeps the pattern itself when nothing matches, so the
+         * caller always has a heap pointer to free in every slot. */
+        if (glob(s, GLOB_NOCHECK, NULL, &g) == 0) {
             for (size_t k = 0; k < g.gl_pathc && m < MAX_ARGS - 1; k++)
                 out[m++] = xstrdup(g.gl_pathv[k]);
             globfree(&g);
+            free(s);
+        } else if (errno == GLOB_NOSPACE && m < MAX_ARGS - 1) {
+            out[m++] = xstrdup(s);
             free(s);
         } else {
             globfree(&g);
             out[m++] = s;
         }
+        flags[m - 1] = 0;
     }
     out[m] = NULL;
     *n = m;
     memcpy(args, out, sizeof(char *) * (size_t)(m + 1));
+    memcpy(g_argflags, flags, (size_t)m);
 }
 
 static void reap_jobs(void)
@@ -579,20 +642,33 @@ static void run_list(char **args, int n)
         int j = i;
         while (j < n && !is_list_op(args[j])) j++;
 
-        int bg = (j < n && !strcmp(args[j], "&"));
-        if (j > i) {
-            int run = 1;
-            if (pending == 1 && status != 0) run = 0;
-            if (pending == 2 && status == 0) run = 0;
-            if (run) status = run_segment(args + i, j - i, bg);
-            else status = (pending == 1) ? status : status;
+        int run = 1;
+        if (pending == 1 && status != 0) run = 0;
+        if (pending == 2 && status == 0) run = 0;
+        if (run) {
+            if (j > i) status = run_segment(args + i, j - i, 0);
+        } else {
+            /* A skipped segment still counts as a successful one from the
+             * point of view of the operator that follows it. */
+            status = 0;
         }
         if (j >= n) break;
 
-        if (!strcmp(args[j], "&&")) pending = 1;
-        else if (!strcmp(args[j], "||")) pending = 2;
+        const char *op = args[j];
+        if (!strcmp(op, "&&")) pending = 1;
+        else if (!strcmp(op, "||")) pending = 2;
         else pending = 0;
         i = j + 1;
+        if (j + 1 >= n) break;          /* trailing operator: nothing left */
+
+        int k = j + 1;
+        while (k < n && !is_list_op(args[k])) k++;
+        if (k < n && !strcmp(args[k], "&")) {
+            /* & backgrounds the whole && / || group in front of it. */
+            status = run_segment(args + i, k - i, 1);
+            i = k + 1;
+            pending = 0;
+        }
     }
     g_status = status;
 }
@@ -614,6 +690,7 @@ static int run_segment(char **args, int n, int bg)
         first++;
     }
     if (first > 0) {
+        memmove(g_argflags, g_argflags + first, (size_t)(n - first));
         args += first;
         n -= first;
     }
@@ -621,20 +698,27 @@ static int run_segment(char **args, int n, int bg)
 
     reap_jobs();
 
-    /* Split off redirections so they apply to a non-pipeline command too. */
+    /* Split off redirections so they apply to a non-pipeline command too.
+     * A bare operator is only paired with a filename when it needs one and
+     * something is actually left in the segment. */
     char *cmd[MAX_ARGS];
     char *redir[MAX_ARGS];
+    unsigned char redir_has_operand[MAX_ARGS];
     int ci = 0, nr = 0;
     for (int i = 0; i < n; i++) {
-        if (is_redir_op(args[i]) && i + 1 < n &&
-            !is_redir_op(args[i + 1]) && !is_list_op(args[i + 1])) {
-            redir[nr++] = args[i];
-            redir[nr++] = args[i + 1];
-            i++;
-        } else if (is_redir_op(args[i])) {
-            redir[nr++] = args[i];
-        } else {
+        if (!is_redir_op(args[i])) {
             cmd[ci++] = args[i];
+            continue;
+        }
+        int append = 0, to_fd = -1;
+        int kind = redir_kind(args[i], &append, &to_fd);
+        redir[nr] = args[i];
+        redir_has_operand[nr] = 0;
+        nr++;
+        if (kind != 3 && i + 1 < n && !is_redir_op(args[i + 1])) {
+            redir[nr] = args[++i];
+            redir_has_operand[nr] = 1;
+            nr++;
         }
     }
     cmd[ci] = NULL;
@@ -661,7 +745,7 @@ static int run_segment(char **args, int n, int bg)
             signal(SIGINT, SIG_DFL);
             signal(SIGQUIT, SIG_DFL);
             int st = has_pipe ? run_pipeline(cmd, ci)
-                              : run_child(cmd, ci, redir, nr);
+                              : run_child(cmd, ci, redir, redir_has_operand, nr);
             _exit(st & 0xff);
         }
         if (g_job_count < MAX_JOBS) g_jobs[g_job_count++] = pid;
@@ -671,8 +755,9 @@ static int run_segment(char **args, int n, int bg)
 
     if (has_pipe) return run_pipeline(cmd, ci);
 
-    if (builtin(cmd, ci)) return g_status;
-    return run_child(cmd, ci, redir, nr);
+    /* Builtins and external commands share the same redirection path so that
+     * `echo hi > f` and `exit 3 > f` behave. */
+    return run_child(cmd, ci, redir, redir_has_operand, nr);
 }
 
 static int run_pipeline(char **args, int n)
@@ -797,53 +882,77 @@ static int run_pipeline(char **args, int n)
     return status;
 }
 
-/* Apply redirections to a single (non-pipeline) command and run it. */
-static int run_child(char **cmd, int ci, char **redir, int nr)
+/* Apply redirections to a single (non-pipeline) command and run it.
+ *
+ * Everything that can fail (open, bad dup) happens before a child is forked,
+ * and the parent's descriptors are always restored, so a failed redirect
+ * never leaves the shell pointing at the wrong file. */
+static int run_child(char **cmd, int ci, char **redir,
+                     const unsigned char *has_operand, int nr)
 {
     int saved[3] = { -1, -1, -1 };
     int to_fd = -1, append = 0;
 
-    /* Validate and open everything before touching our own descriptors. */
-    for (int i = 0; i < nr; i += 2) {
+    /* Save a descriptor once, the first time it is redirected. */
+#define SAVE(fd)                                                            \
+    do {                                                                    \
+        if ((fd) < 3 && saved[(fd)] < 0) saved[(fd)] = dup(fd);             \
+    } while (0)
+
+    for (int i = 0; i < nr; i++) {
         int kind = redir_kind(redir[i], &append, &to_fd);
         int fd = redir_fd(redir[i]);
+        int has_oper = has_operand[i];
 
+        if (!kind) continue;
+        if (kind != 3 && !has_oper) {
+            fprintf(stderr, "cshell: %s: missing filename\n", redir[i]);
+            goto fail;
+        }
         if (kind == 3) {
-            if (to_fd < 0) continue;
-            if (to_fd > 2) {
+            /* N>&M only works when M is still open in the shell. */
+            if (to_fd > 2 || fcntl(to_fd, F_GETFD) < 0) {
                 fprintf(stderr, "cshell: %d: bad file descriptor\n", to_fd);
-                return 1;
+                goto fail;
             }
-            if (saved[fd] < 0) saved[fd] = dup(fd);
-            dup2(to_fd, fd);
+            SAVE(fd);
+            if (dup2(to_fd, fd) < 0) goto fail;
             continue;
         }
-        if (i + 1 >= nr) {
-            fprintf(stderr, "cshell: %s: missing filename\n", redir[i]);
-            return 1;
+        if (fd > 2) {
+            SAVE(3);
+            if (fcntl(fd, F_GETFD) < 0) {
+                fprintf(stderr, "cshell: %d: bad file descriptor\n", fd);
+                goto fail;
+            }
         }
-        const char *path = redir[i + 1];
+        int nfd;
         if (kind == 1) {
-            int nfd = open(path, O_RDONLY);
-            if (nfd < 0) {
-                fprintf(stderr, "cshell: %s: %s\n", path, strerror(errno));
-                return 1;
-            }
-            if (saved[fd] < 0) saved[fd] = dup(fd);
-            dup2(nfd, fd);
-            close(nfd);
-        } else if (kind == 2) {
+            nfd = open(redir[i + 1], O_RDONLY);
+        } else {
             int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
-            int nfd = open(path, flags, 0644);
-            if (nfd < 0) {
-                fprintf(stderr, "cshell: %s: %s\n", path, strerror(errno));
-                return 1;
-            }
-            if (saved[fd] < 0) saved[fd] = dup(fd);
-            dup2(nfd, fd);
-            close(nfd);
+            nfd = open(redir[i + 1], flags, 0644);
         }
+        if (nfd < 0) {
+            fprintf(stderr, "cshell: %s: %s\n", redir[i + 1], strerror(errno));
+            goto fail;
+        }
+        if (fd > 2) {
+            if (dup2(nfd, fd) < 0) {
+                close(nfd);
+                goto fail;
+            }
+            close(nfd);
+            continue;
+        }
+        SAVE(fd);
+        if (dup2(nfd, fd) < 0) {
+            close(nfd);
+            goto fail;
+        }
+        close(nfd);
     }
+#undef SAVE
 
     int st;
     if (builtin(cmd, ci)) {
@@ -861,15 +970,25 @@ static int run_child(char **cmd, int ci, char **redir, int nr)
             _exit(errno == ENOENT ? 127 : 126);
         } else {
             int wst;
-            waitpid(pid, &wst, 0);
+            while (waitpid(pid, &wst, -1) < 0 && errno == EINTR)
+                ;
             if (WIFEXITED(wst)) st = WEXITSTATUS(wst);
             else if (WIFSIGNALED(wst)) st = 128 + WTERMSIG(wst);
             else st = 1;
         }
     }
+    goto restore;
 
+fail:
+    st = 1;
+restore:
     for (int f = 0; f < 3; f++)
-        if (saved[f] >= 0) { dup2(saved[f], f); close(saved[f]); }
+        if (saved[f] >= 0) {
+            dup2(saved[f], f);
+            close(saved[f]);
+        }
+    /* Restoring stdout may have replaced a buffered stream target. */
+    if (saved[1] >= 0) fflush(stdout);
     return st;
 }
 
@@ -904,7 +1023,6 @@ static int bi_cd(char **a, int n)
             return 1;
         }
         target = g_prev_cwd;
-        printf("%s\n", target);
     }
     char cur[PATH_MAX];
     if (!getcwd(cur, sizeof(cur))) cur[0] = '\0';
@@ -975,6 +1093,7 @@ static int bi_wait(void)
     while (g_job_count > 0) {
         int st;
         pid_t pid = waitpid(g_jobs[0], &st, 0);
+        if (pid < 0 && errno == EINTR) continue;
         if (pid < 0) break;
         for (int i = 0; i < g_job_count; i++)
             if (g_jobs[i] == pid) { g_jobs[i] = g_jobs[--g_job_count]; break; }
@@ -984,12 +1103,45 @@ static int bi_wait(void)
 
 static void hist_add(const char *line)
 {
+    /* Only real input lines are history, not each line of a piped script. */
+    if (!g_interactive) return;
     if (g_hist_count >= MAX_HIST) {
         free(g_hist[0]);
         memmove(g_hist, g_hist + 1, sizeof(char *) * (size_t)(MAX_HIST - 1));
         g_hist_count--;
     }
     g_hist[g_hist_count++] = xstrdup(line);
+}
+
+/* !N must keep referring to the same command across sessions. */
+static void hist_load(void)
+{
+    if (!g_hist_file || !*g_hist_file) return;
+    FILE *f = fopen(g_hist_file, "r");
+    if (!f) return;
+    char *line;
+    while ((line = read_line(f)) != NULL) {
+        if (line[0]) {
+            g_hist[g_hist_count++] = line;
+            if (g_hist_count >= MAX_HIST) {
+                free(g_hist[0]);
+                memmove(g_hist, g_hist + 1, sizeof(char *) * (size_t)(MAX_HIST - 1));
+                g_hist_count--;
+            }
+        } else
+            free(line);
+    }
+    fclose(f);
+}
+
+static void hist_save(void)
+{
+    if (!g_hist_file || !*g_hist_file || !g_hist_count) return;
+    FILE *f = fopen(g_hist_file, "w");
+    if (!f) return;
+    for (int i = 0; i < g_hist_count; i++)
+        fprintf(f, "%s\n", g_hist[i]);
+    fclose(f);
 }
 
 static int hist_expand(const char *line, char **out)
